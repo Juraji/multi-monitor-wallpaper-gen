@@ -1,15 +1,14 @@
-import logging
-import os
+import glob
 from argparse import Namespace, ArgumentParser
 from concurrent.futures import Future
 from concurrent.futures.thread import ThreadPoolExecutor
+from itertools import product
 from pathlib import Path
 
-from app.config.constants import GENERATED_OUT_DIR
-from app.config.model import MMFitMode, MMDesktopLayout, MMImageSet
-from app.config.profiles import load_profile
-from app.render.render import render_image_set
+from ..config import MMDesktopLayout, MMImageSet, load_profile
 from .command import Command, SubParsersAction
+from ..render import render_image_set
+
 
 class GenerateCommand(Command):
     def __init__(self, sub_parsers: SubParsersAction):
@@ -17,93 +16,99 @@ class GenerateCommand(Command):
 
     def register_arguments(self, parser: ArgumentParser):
         parser.add_argument(
-            '-o', '--output-dir',
-            default=GENERATED_OUT_DIR,
+            '-o', '--out-file-name',
             type=Path,
-            help='The directory to output the generated images to. Defaults to "./generated"'
+            help=f'The file pattern to output the generated images to. (overrides profile setting)'
         )
         parser.add_argument(
             '-r', '--replace',
             action='store_true',
-            default=False,
-            help='Replace images in the target directory. Defaults to "False".'
+            help='Replace images in the target directory. (overrides profile setting)'
         )
         parser.add_argument(
             '--bake-icc',
             action='store_true',
-            default=False,
-            help='Bake monitor ICC profiles (Gnome users will want this). Defaults to "False".'
+            help='Bake monitor ICC profiles (Gnome users will want this). (overrides profile setting)'
         )
         parser.add_argument(
             '-w', '--max-workers',
             type=int,
-            default=max(4, os.cpu_count()),
-            help='The maximum number of workers to use. Defaults to the cpu core count with a minimum of 4.'
+            help='The maximum number of workers to use. (overrides profile setting)'
         )
         parser.add_argument(
             '-i', '--start-index',
             type=int,
-            default=1,
-            help='The starting index when using the "{index}" key in wallpaper names. Defaults to 1.'
+            help='The starting index when using the "{index}" key in wallpaper names. (overrides profile setting)'
         )
 
     def execute(self, args: Namespace) -> int:
         self.logger.info(f'Loading config from {args.configuration}...')
         profile = load_profile(args.configuration)
-        output_dir: Path = args.output_dir
-        replace_images: bool = args.replace
-        bake_icc: bool = args.bake_icc
-        max_workers: int = args.max_workers
-        start_index: int = args.start_index
-        fit_mode: MMFitMode = profile.fit_mode
-        background_color: str = profile.background_color
-        compression_quality = profile.compression_quality
+
+        # Parameter overrides
+        profile.out_file_name = args.out_file_name or profile.out_file_name
+        profile.replace_images = args.replace or profile.replace_images
+        profile.bake_icc = args.bake_icc or profile.bake_icc
+        profile.max_workers = args.max_workers or profile.max_workers
+        profile.start_index = args.start_index or profile.start_index
+
 
         self.logger.info(f"""\
 Configuration loaded:
   Screens: {len(profile.monitors)}
-  Image sets: {len(profile.image_sets)}
-  Replace images: {'yes' if replace_images else 'no'}
-  Max workers: {max_workers}
-  Bake ICC: {'yes' if bake_icc else 'no'}
-  Start index: {start_index}
-  Fit mode: {fit_mode}
-  Background color: {background_color}
-  Compression quality: {compression_quality}""")
-
-        if not output_dir.exists():
-            logging.info(f'Creating directory {output_dir}...')
-            output_dir.mkdir(parents=True)
+  Base image sets: {len(profile.image_sets)}
+  Replace images: {'yes' if profile.replace_images else 'no'}
+  Max workers: {profile.max_workers}
+  Bake ICC: {'yes' if profile.bake_icc else 'no'}
+  Start index: {profile.start_index}
+  Fit mode: {profile.fit_mode}
+  Background color: {profile.background_color}
+  Compression quality: {profile.compression_quality}
+""")
 
         screen_layout = MMDesktopLayout(profile.monitors)
 
         def image_set_handler(image_set: MMImageSet, index: int):
-            file_name = image_set.file_name.format(index=index)
-            set_out_path: Path = output_dir / file_name
-            if set_out_path.exists():
-                if not replace_images:
-                    self.logger.info(f'Image {file_name} already exists, skipping generation.')
+            set_output_path = Path(profile.out_file_name.format(index=index))
+            if set_output_path.exists():
+                if not profile.replace_images:
+                    self.logger.info(f'Image {set_output_path} already exists, skipping generation.')
                     return
 
-            self.logger.info(f'Generating image {file_name}...')
-            render_image_set(image_set,
-                             set_out_path,
-                             screen_layout,
-                             fit_mode,
-                             background_color,
-                             bake_icc,
-                             compression_quality)
+            self.logger.info(f'Generating image {set_output_path}...')
+            render_image_set(profile, image_set, screen_layout, set_output_path)
 
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        with ThreadPoolExecutor(max_workers=profile.max_workers) as executor:
             futures: list[Future[None]] = []
 
-            for (i, s) in enumerate(profile.image_sets):
-                i = start_index + i
-                future = executor.submit(image_set_handler, s, i)
-                futures.append(future)
+            set_index: int = profile.start_index
+            for (i, o_set) in enumerate(profile.image_sets):
+                expanded_sets = self.expand_image_set(o_set)
+                self.logger.info(f"Image set {i} expanded to {len(expanded_sets)} images.")
+
+                for s in expanded_sets:
+                    future = executor.submit(image_set_handler, s, set_index)
+                    futures.append(future)
+                    set_index+=1
 
             for future in futures:
                 future.result()
 
             self.logger.info('Done!')
             return 0
+
+    @staticmethod
+    def expand_image_set(image_set: MMImageSet) -> list[MMImageSet]:
+        expanded_sets: list[MMImageSet] = []
+        grid: dict[str, list[str]] = {}
+
+        for (mon,path) in image_set.images.items():
+            paths = glob.glob(path)
+            grid[mon] = paths
+
+        monitors = list(grid.keys())
+        for combo in product(*grid.values()):
+            resolved = dict(zip(monitors, combo))
+            expanded_sets.append(MMImageSet(images=resolved))
+
+        return expanded_sets

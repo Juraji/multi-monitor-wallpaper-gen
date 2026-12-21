@@ -1,8 +1,11 @@
+import os
 from enum import Enum
 from pathlib import Path
 
 from PIL.ImageCms import ImageCmsProfile
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, model_validator
+
+from app.config import GENERATED_OUT_DIR
 
 
 class MMFitMode(Enum):
@@ -29,7 +32,10 @@ class MMMonitor(BaseModel):
                     self.__cms_profile = ImageCmsProfile(f)
             return self.__cms_profile
         except Exception as e:
-            raise RuntimeError(f'Failed to load CMS profile from {self.icc} for screen {self.device_id}') from e
+            raise RuntimeError(
+                f'Failed to load CMS profile from {self.icc} for screen '
+                f'{self.device_id}',
+            ) from e
 
 
 class MMDesktopLayout:
@@ -53,16 +59,10 @@ class MMDesktopLayout:
 
 
 class MMImageSet(BaseModel):
-    file_name: str = Field(description='Image name', min_length=1, default="Wallpaper {index}.jpg")
-    images: dict[str, Path | None] = Field(description='Paths to images to use for this set', min_length=1)
-
-    @field_validator('images', mode='after')
-    @classmethod
-    def validate_images_exist(cls, v: dict[str, Path | None]) -> dict[str, Path | None]:
-        for dev_id, img in v.items():
-            if img and not img.exists():
-                raise ValueError(f'Image file does not exist: {img}')
-        return v
+    images: dict[str, str] = Field(
+        description='Paths to images to use; or glob patterns; per monitor',
+        min_length=1,
+    )
 
 
 class MMProfile(BaseModel):
@@ -70,24 +70,27 @@ class MMProfile(BaseModel):
     background_color: str = Field(description='Background color', default='black')
     fit_mode: MMFitMode = Field(description='Image fit mode', default=MMFitMode.COVER)
     compression_quality: int = Field(description='Compression quality', default=100)
+    out_file_name: str = Field(
+        description='Output file name',
+        default=GENERATED_OUT_DIR,
+    )
+    replace_images: bool = Field(description='Replace images', default=False)
+    bake_icc: bool = Field(description='Bake ICC', default=False)
+    max_workers: int = Field(
+        description='Max number of workers',
+        gt=0,
+        default=max(4, os.cpu_count() or 4),
+    )
+    start_index: int = Field(description='Start index', default=1)
     image_sets: list[MMImageSet] = Field(description='Image set list', default=[])
-
-    @field_validator('image_sets', mode='after')
-    @classmethod
-    def validate_unique_set_names(cls, v: list[MMImageSet]) -> list[MMImageSet]:
-        # We need to ignore names that have the {index} keyword, as they will automatically be unique.
-        unindexed_names = [s.file_name for s in v if "{index}" not in s.file_name]
-        unique_unindexed_names = set(unindexed_names)
-        if len(unique_unindexed_names) != len(unindexed_names):
-            raise ValueError('Image set names must not contain duplicate names.')
-        return v
 
     @model_validator(mode='after')
     def validate_device_ids(self) -> 'MMProfile':
-        # Images are assigned by monitor device ID, we need to check that all set ids are known.
+        # Images are assigned by monitor device ID, we need to check that all set ids
+        # are known.
         device_ids = {m.device_id for m in self.monitors}
         for s in self.image_sets:
             for k in s.images.keys():
                 if k not in device_ids:
-                    raise ValueError(f'Image set {s.file_name} contains an unknown device id ({k}).')
+                    raise ValueError(f'Image set contains an unknown device id ({k}).')
         return self
