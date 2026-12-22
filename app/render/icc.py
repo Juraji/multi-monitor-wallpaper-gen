@@ -1,7 +1,9 @@
 from io import BytesIO
+from typing import cast
 
 from PIL import Image
 from PIL.ImageCms import ImageCmsProfile, profileToProfile, Intent
+from typing_extensions import Buffer
 
 from app.config.constants import STANDARD_SRGB_PROFILE, TARGET_IMAGE_MODE
 
@@ -23,7 +25,7 @@ def __bake_color_profile(image: Image.Image, target_profile: ImageCmsProfile):
 
     if "icc_profile" in image.info:
         # Use embedded profile as source for baking
-        embedded_icc_bytes = image.info.get("icc_profile")
+        embedded_icc_bytes = cast(Buffer, image.info.get("icc_profile"))
         source_profile = ImageCmsProfile(BytesIO(embedded_icc_bytes))
 
     profileToProfile(
@@ -32,5 +34,5 @@ def __bake_color_profile(image: Image.Image, target_profile: ImageCmsProfile):
         outputProfile=target_profile,
         renderingIntent=Intent.PERCEPTUAL,
         outputMode=TARGET_IMAGE_MODE,
-        inPlace=True
+        inPlace=True,
     )
