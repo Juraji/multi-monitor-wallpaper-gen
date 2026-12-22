@@ -74,6 +74,7 @@ class MMProfile(BaseModel):
         description='Output file name',
         default=GENERATED_OUT_DIR,
     )
+    clear_output_dir: bool = Field(description='Delete all image files from the output parent dir before starting', default=False)
     replace_images: bool = Field(description='Replace images', default=False)
     bake_icc: bool = Field(description='Bake ICC', default=False)
     max_workers: int = Field(
